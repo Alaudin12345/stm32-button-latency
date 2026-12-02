@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Assignment 3 – Timer &amp; EXTI</title>
+<style>
+  @page { size: A4; margin: 16mm 15mm; }
+  body { font-family: "Segoe UI", Arial, sans-serif; font-size: 10pt; line-height: 1.4; color: #111; }
+  h1 { font-size: 17pt; margin: 0 0 2mm; }
+  h2 { font-size: 12.5pt; margin: 6mm 0 2mm; border-bottom: 1px solid #999; padding-bottom: 1mm; }
+  .sub { color: #444; margin-bottom: 4mm; }
+  table { border-collapse: collapse; width: 100%; margin: 2mm 0 3mm; }
+  th, td { border: 1px solid #888; padding: 1.2mm 2mm; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  th { background: #e8e8e8; }
+  td.min { background: #cfe8cf; font-weight: bold; }
+  td.max { background: #f3c9c9; font-weight: bold; }
+  code { font-family: Consolas, monospace; font-size: 9pt; }
+  ul { margin: 1mm 0 2mm; padding-left: 6mm; }
+  figure { margin: 3mm 0; page-break-inside: avoid; }
+  figure img { width: 100%; border: 1px solid #999; }
+  figcaption { font-size: 9pt; color: #333; margin-top: 1mm; }
+  .page { page-break-before: always; }
+  .small { font-size: 9pt; color: #333; }
+</style>
+</head>
+<body>
+
+<h1>Assignment 3 – Timer &amp; EXTI: Button-to-LED Latency</h1>
+<div class="sub">NUCLEO-L432KC + Click-Shield · TIM16 · LEDs blue (IRQ handler) and green (HAL callback)</div>
+
+<h2>1. Setup</h2>
+<ul>
+  <li><b>Part 1 – timer:</b> TIM16 interrupts every 10 ms (32 MHz / 32000 = 1 kHz, ARR = 9). On a falling edge of the button, <code>TIM1_UP_TIM16_IRQHandler</code> toggles the blue LED and <code>HAL_TIM_PeriodElapsedCallback</code> toggles the green LED.</li>
+  <li><b>Part 2 – EXTI:</b> PA3 raises EXTI3 on the falling edge. <code>EXTI3_IRQHandler</code> toggles blue, <code>HAL_GPIO_EXTI_Callback</code> toggles green. Debounced: a path re-arms only after the button was HIGH for 20 ms.</li>
+  <li>Both paths evaluate the button independently. All four toggle with <code>HAL_GPIO_TogglePin()</code>. <code>DETECTION_MODE</code> in <code>button_events.h</code> selects the part. Debug build (<code>-O0</code>), 32 MHz.</li>
+  <li><b>Logic analyzer:</b> D0 = PA4 (blue), D1 = PA8 (green), D2 = PA3 (button), 24 MS/s (41.7 ns), trigger on the falling edge of the button. Latency = falling edge on PA3 to the first edge on the LED. Marker pair 0 measures blue, pair 1 measures green.</li>
+</ul>
+
+<h2>2. Results</h2>
+<table>
+  <tr><th>Path</th><th>Run 1 [µs]</th><th>Run 2 [µs]</th><th>Run 3 [µs]</th><th>Mean [µs]</th></tr>
+  <tr><td>Timer + IRQ handler (blue)</td><td>6889.667</td><td>8509.208</td><td>1639.417</td><td>5679.431</td></tr>
+  <tr><td>Timer + HAL callback (green)</td><td>6898.417</td><td class="max">8517.917 (longest)</td><td>1648.125</td><td>5688.153</td></tr>
+  <tr><td>EXTI + IRQ handler (blue)</td><td>3.667</td><td class="min">3.625 (shortest)</td><td class="min">3.625 (shortest)</td><td>3.639</td></tr>
+  <tr><td>EXTI + HAL callback (green)</td><td>8.458</td><td>8.375</td><td>8.417</td><td>8.417</td></tr>
+</table>
+<table>
+  <tr><th>HAL callback − IRQ handler</th><th>Run 1 [µs]</th><th>Run 2 [µs]</th><th>Run 3 [µs]</th></tr>
+  <tr><td>Timer</td><td>8.750</td><td>8.708</td><td>8.708</td></tr>
+  <tr><td>EXTI</td><td>4.792</td><td>4.750</td><td>4.792</td></tr>
+</table>
+<p class="small">Files: <code>measurements/timer_1.sal</code> … <code>exti_3.sal</code>.</p>
+
+<h2>3. Timer vs. EXTI</h2>
+<p>In timer mode the button is only checked every 10 ms. The press is seen at the next update interrupt, so the latency lies between 0 and 10 ms, depending on when the button is pressed (here 1.6 to 8.5 ms, mean 5.7 ms). In EXTI mode the edge itself raises the interrupt. The latency is about 3.6 µs (blue) and 8.4 µs (green) and varies by at most 0.08 µs. So EXTI reacts about 1000 times faster, and the delay hardly changes. The timer interrupt also runs every 10 ms when the button is not pressed.</p>
+
+<h2>4. IRQ handler vs. HAL callback</h2>
+<p>The IRQ handler toggles blue first. Then the HAL IRQ handler runs and calls the callback, which toggles green. The difference is the HAL overhead:</p>
+<ul>
+  <li><b>Timer: 8.7 µs.</b> <code>HAL_TIM_IRQHandler</code> checks the capture/compare flags 1–4 before it handles the update flag and calls <code>HAL_TIM_PeriodElapsedCallback</code>.</li>
+  <li><b>EXTI: 4.8 µs.</b> <code>HAL_GPIO_EXTI_IRQHandler</code> only checks and clears the pending bit, then calls <code>HAL_GPIO_EXTI_Callback</code>.</li>
+</ul>
+<p>The callback is easier to use because the HAL clears the flags, but it costs a few µs. With a 10 ms timer period that does not matter. In EXTI mode the callback takes more than twice as long as the handler.</p>
+<p>In timer mode the two paths read PA3 about 8.7 µs apart. If the edge falls exactly between the two reads, green toggles one period (10 ms) before blue. This did not happen in the measurements.</p>
+
+<h2>5. Bounce</h2>
+<p>No bounce was visible on PA3 in any capture: exactly one falling and one rising edge per press. Each LED toggled exactly once per press and not on release. So the debouncing in EXTI mode is only tested by the unit tests (<code>tests/test_button_logic.c</code>, 18 checks, 0 failures). In timer mode, the 10 ms sampling ignores shorter bounce anyway.</p>
+
+<div class="page"></div>
+<h2>6. Screenshots – Part 1 (timer)</h2>
+<figure><img src="../measurements/timer_1.png" alt="timer_1"><figcaption>timer_1: blue 6.889667 ms, green 6.898417 ms.</figcaption></figure>
+<figure><img src="../measurements/timer_2.png" alt="timer_2"><figcaption>timer_2: blue 8.509208 ms, green 8.517917 ms (longest value).</figcaption></figure>
+<div class="page"></div>
+<figure><img src="../measurements/timer_3.png" alt="timer_3"><figcaption>timer_3: blue 1.639417 ms, green 1.648125 ms.</figcaption></figure>
+
+<h2>7. Screenshots – Part 2 (EXTI)</h2>
+<figure><img src="../measurements/exti_1.png" alt="exti_1"><figcaption>exti_1: blue 3.667 µs, green 8.458 µs.</figcaption></figure>
+<div class="page"></div>
+<figure><img src="../measurements/exti_2.png" alt="exti_2"><figcaption>exti_2: blue 3.625 µs (shortest value), green 8.375 µs.</figcaption></figure>
+<figure><img src="../measurements/exti_3.png" alt="exti_3"><figcaption>exti_3: blue 3.625 µs (shortest value), green 8.417 µs.</figcaption></figure>
+
+</body>
+</html>
